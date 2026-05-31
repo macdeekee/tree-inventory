@@ -61,6 +61,13 @@ textarea {
   background: #2563eb;
 }
 
+.tree-square-marker {
+  display: block;
+  border-style: solid;
+  border-color: #ffffff;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+}
+
 .leaflet-control-attribution {
   font-size: 10px;
 }

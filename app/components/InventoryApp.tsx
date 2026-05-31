@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type L from "leaflet";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import { booleanPointInPolygon, point } from "@turf/turf";
 import {
   Camera,
   Crosshair,
@@ -11,10 +12,19 @@ import {
   Save,
   Trash2
 } from "lucide-react";
+import { propertyBoundaryGeoJson } from "../data/propertyBoundary";
+import type { Tree, TreeStatus } from "../types/tree";
 
-type TreeStatus = "preserve" | "remove" | "review";
 type ConflictType = "none" | "driveway" | "building" | "septic" | "utility" | "boundary";
-type OverlayType = Exclude<ConflictType, "none">;
+
+const PropertyBoundaryMap = dynamic(() => import("./PropertyBoundaryMap"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex h-[520px] min-h-[62vh] items-center justify-center rounded-lg border border-forest-100 bg-white text-sm text-slate-600 shadow-panel">
+      Loading property map...
+    </div>
+  )
+});
 
 type Photo = {
   id: string;
@@ -42,12 +52,6 @@ type TreeRecord = {
   updatedAt: string;
 };
 
-type PlanShape = {
-  id: string;
-  type: OverlayType;
-  points: Array<[number, number]>;
-};
-
 type DraftTree = {
   id?: string;
   latitude: string;
@@ -63,7 +67,6 @@ type DraftTree = {
 };
 
 const STORAGE_KEY = "tree-inventory-records-v1";
-const SHAPES_KEY = "tree-inventory-plan-shapes-v1";
 
 const SPECIES = [
   "Douglas Fir",
@@ -87,14 +90,6 @@ const SPECIES_FACTORS: Record<string, number> = {
   "Red Alder": 0.36
 };
 
-const SHAPE_COLORS: Record<OverlayType, string> = {
-  driveway: "#7c3aed",
-  building: "#111827",
-  septic: "#0f766e",
-  utility: "#ea580c",
-  boundary: "#475569"
-};
-
 const defaultDraft: DraftTree = {
   latitude: "",
   longitude: "",
@@ -102,7 +97,7 @@ const defaultDraft: DraftTree = {
   circumferenceIn: "",
   heightFt: "80",
   health: "good",
-  status: "review",
+  status: "preserve",
   conflictType: "none",
   notes: "",
   photos: []
@@ -128,9 +123,8 @@ function estimate(species: string, circumferenceIn: number, heightFt: number) {
   };
 }
 
-function statusLabel(record: TreeRecord) {
-  if (record.conflictType !== "none") return "conflict";
-  return record.status;
+function statusDisplay(status: TreeStatus) {
+  return status.replace("-", " ");
 }
 
 function csvEscape(value: string | number) {
@@ -184,21 +178,9 @@ export default function InventoryApp() {
     const stored = window.localStorage.getItem(STORAGE_KEY);
     return stored ? (JSON.parse(stored) as TreeRecord[]) : [];
   });
-  const [shapes, setShapes] = useState<PlanShape[]>(() => {
-    if (typeof window === "undefined") return [];
-    const stored = window.localStorage.getItem(SHAPES_KEY);
-    return stored ? (JSON.parse(stored) as PlanShape[]) : [];
-  });
   const [draft, setDraft] = useState<DraftTree>(defaultDraft);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [gpsMessage, setGpsMessage] = useState("GPS not captured");
-  const [mapReady, setMapReady] = useState(false);
-  const [activeShape, setActiveShape] = useState<OverlayType | null>(null);
-
-  const mapEl = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layersRef = useRef<L.LayerGroup | null>(null);
-  const leafletRef = useRef<typeof L | null>(null);
 
   useEffect(() => {
     if ("serviceWorker" in navigator) {
@@ -210,54 +192,21 @@ export default function InventoryApp() {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
   }, [records]);
 
-  useEffect(() => {
-    window.localStorage.setItem(SHAPES_KEY, JSON.stringify(shapes));
-  }, [shapes]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function initMap() {
-      if (!mapEl.current || mapRef.current) return;
-      const leaflet = await import("leaflet");
-      if (cancelled || !mapEl.current) return;
-
-      leafletRef.current = leaflet;
-      const map = leaflet.map(mapEl.current, {
-        center: [45.55, -122.68],
-        zoom: 17,
-        zoomControl: false
-      });
-
-      leaflet
-        .tileLayer(
-          "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-          {
-            attribution:
-              "Tiles &copy; Esri, Maxar, Earthstar Geographics, and the GIS User Community",
-            maxZoom: 20
-          }
-        )
-        .addTo(map);
-
-      leaflet.control.zoom({ position: "bottomright" }).addTo(map);
-      layersRef.current = leaflet.layerGroup().addTo(map);
-      mapRef.current = map;
-      setMapReady(true);
-    }
-
-    initMap();
-
-    return () => {
-      cancelled = true;
-      mapRef.current?.remove();
-      mapRef.current = null;
-    };
-  }, []);
-
   const selectedRecord = useMemo(
     () => records.find((record) => record.id === selectedId) ?? null,
     [records, selectedId]
+  );
+
+  const mapTrees = useMemo<Tree[]>(
+    () =>
+      records.map((record) => ({
+        id: record.id,
+        species: record.species,
+        latitude: record.latitude,
+        longitude: record.longitude,
+        status: record.status
+      })),
+    [records]
   );
 
   const totals = useMemo(
@@ -269,10 +218,20 @@ export default function InventoryApp() {
           mulch: sum.mulch + record.mulchCubicYards,
           preserve: sum.preserve + (record.status === "preserve" ? 1 : 0),
           remove: sum.remove + (record.status === "remove" ? 1 : 0),
-          review: sum.review + (record.status === "review" ? 1 : 0),
+          futureRoad: sum.futureRoad + (record.status === "future-road" ? 1 : 0),
+          futureBuilding: sum.futureBuilding + (record.status === "future-building" ? 1 : 0),
           conflicts: sum.conflicts + (record.conflictType !== "none" ? 1 : 0)
         }),
-        { timber: 0, firewood: 0, mulch: 0, preserve: 0, remove: 0, review: 0, conflicts: 0 }
+        {
+          timber: 0,
+          firewood: 0,
+          mulch: 0,
+          preserve: 0,
+          remove: 0,
+          futureRoad: 0,
+          futureBuilding: 0,
+          conflicts: 0
+        }
       ),
     [records]
   );
@@ -283,94 +242,6 @@ export default function InventoryApp() {
     if (!Number.isFinite(circumference) || circumference <= 0) return null;
     return estimate(draft.species, circumference, Number.isFinite(height) ? height : 0);
   }, [draft.circumferenceIn, draft.heightFt, draft.species]);
-
-  useEffect(() => {
-    const leaflet = leafletRef.current;
-    const group = layersRef.current;
-    const map = mapRef.current;
-    if (!leaflet || !group || !map) return;
-
-    group.clearLayers();
-
-    shapes.forEach((shape) => {
-      if (shape.points.length < 2) return;
-      const color = SHAPE_COLORS[shape.type];
-      const layer =
-        shape.type === "building" || shape.type === "septic" || shape.type === "boundary"
-          ? leaflet.polygon(shape.points, { color, weight: 3, fillOpacity: 0.15 })
-          : leaflet.polyline(shape.points, { color, weight: 5, opacity: 0.85 });
-      layer.addTo(group);
-      layer.bindPopup(`${shape.type.replace("-", " ")} overlay`);
-    });
-
-    records.forEach((record) => {
-      const markerStatus = statusLabel(record);
-      const icon = leaflet.divIcon({
-        className: "",
-        html: `<span class="tree-marker tree-marker--${markerStatus}" style="display:block;width:18px;height:18px"></span>`,
-        iconSize: [18, 18],
-        iconAnchor: [9, 9]
-      });
-
-      leaflet
-        .marker([record.latitude, record.longitude], { icon })
-        .addTo(group)
-        .bindPopup(
-          `<strong>${record.id}</strong><br>${record.species}<br>${record.dbhIn}" DBH<br>${record.status}${
-            record.conflictType !== "none" ? ` / ${record.conflictType}` : ""
-          }`
-        )
-        .on("click", () => {
-          setSelectedId(record.id);
-          setDraft({
-            id: record.id,
-            latitude: String(record.latitude),
-            longitude: String(record.longitude),
-            species: record.species,
-            circumferenceIn: String(record.circumferenceIn),
-            heightFt: String(record.heightFt),
-            health: record.health,
-            status: record.status,
-            conflictType: record.conflictType,
-            notes: record.notes,
-            photos: record.photos
-          });
-        });
-    });
-
-    if (records.length > 0) {
-      const bounds = leaflet.latLngBounds(records.map((record) => [record.latitude, record.longitude]));
-      map.fitBounds(bounds.pad(0.2), { maxZoom: 18, animate: false });
-    }
-  }, [mapReady, records, shapes]);
-
-  useEffect(() => {
-    const map = mapRef.current;
-    const leaflet = leafletRef.current;
-    if (!map || !leaflet) return;
-
-    function onClick(event: L.LeafletMouseEvent) {
-      if (!activeShape) return;
-      const point: [number, number] = [
-        Number(event.latlng.lat.toFixed(7)),
-        Number(event.latlng.lng.toFixed(7))
-      ];
-      setShapes((current) => {
-        const latest = current[current.length - 1];
-        if (latest?.type === activeShape && latest.points.length < 8) {
-          return current.map((shape) =>
-            shape.id === latest.id ? { ...shape, points: [...shape.points, point] } : shape
-          );
-        }
-        return [...current, { id: makeId("shape"), type: activeShape, points: [point] }];
-      });
-    }
-
-    map.on("click", onClick);
-    return () => {
-      map.off("click", onClick);
-    };
-  }, [activeShape, mapReady]);
 
   const captureGps = useCallback(() => {
     if (!navigator.geolocation) {
@@ -389,7 +260,6 @@ export default function InventoryApp() {
           longitude: String(longitude)
         }));
         setGpsMessage(`Captured within ${Math.round(position.coords.accuracy)} m`);
-        mapRef.current?.setView([latitude, longitude], 19);
       },
       (error) => setGpsMessage(error.message),
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
@@ -410,6 +280,12 @@ export default function InventoryApp() {
 
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || !circumferenceIn) {
       setGpsMessage("Latitude, longitude, and circumference are required");
+      return;
+    }
+
+    const isInsideBoundary = booleanPointInPolygon(point([longitude, latitude]), propertyBoundaryGeoJson);
+    if (!isInsideBoundary) {
+      setGpsMessage("Tree location is outside the property boundary");
       return;
     }
 
@@ -443,6 +319,7 @@ export default function InventoryApp() {
     });
     setSelectedId(record.id);
     setDraft((current) => ({ ...current, id: record.id }));
+    setGpsMessage("Tree saved inside property boundary");
   }
 
   function deleteTree() {
@@ -480,6 +357,28 @@ export default function InventoryApp() {
     );
     setDraft((current) => ({ ...current, photos: [...current.photos, ...photos] }));
   }
+
+  const selectTree = useCallback(
+    (treeId: string) => {
+      const record = records.find((item) => item.id === treeId);
+      if (!record) return;
+      setSelectedId(record.id);
+      setDraft({
+        id: record.id,
+        latitude: String(record.latitude),
+        longitude: String(record.longitude),
+        species: record.species,
+        circumferenceIn: String(record.circumferenceIn),
+        heightFt: String(record.heightFt),
+        health: record.health,
+        status: record.status,
+        conflictType: record.conflictType,
+        notes: record.notes,
+        photos: record.photos
+      });
+    },
+    [records]
+  );
 
   return (
     <main className="min-h-screen bg-[#f6f3ed]">
@@ -616,8 +515,8 @@ export default function InventoryApp() {
               </label>
             </div>
 
-            <div className="mt-4 grid grid-cols-3 gap-2">
-              {(["preserve", "remove", "review"] as TreeStatus[]).map((status) => (
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              {(["preserve", "remove", "future-road", "future-building"] as TreeStatus[]).map((status) => (
                 <button
                   key={status}
                   className={`rounded-md border px-2 py-2 text-sm font-semibold capitalize ${
@@ -627,7 +526,7 @@ export default function InventoryApp() {
                   }`}
                   onClick={() => setDraft({ ...draft, status })}
                 >
-                  {status}
+                  {statusDisplay(status)}
                 </button>
               ))}
             </div>
@@ -698,37 +597,12 @@ export default function InventoryApp() {
         </div>
 
         <div className="space-y-4">
-          <div className="overflow-hidden rounded-lg border border-forest-100 bg-white shadow-panel">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-forest-100 p-3">
-              <div>
-                <h2 className="font-semibold text-forest-900">Satellite Map</h2>
-                <p className="text-sm text-slate-600">Tap a tree marker to edit it.</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {(["driveway", "building", "septic", "utility", "boundary"] as OverlayType[]).map(
-                  (type) => (
-                    <button
-                      key={type}
-                      className={`rounded-md border px-2 py-1 text-xs font-semibold capitalize ${
-                        activeShape === type ? "border-forest-700 bg-forest-700 text-white" : ""
-                      }`}
-                      onClick={() => setActiveShape(activeShape === type ? null : type)}
-                    >
-                      {type}
-                    </button>
-                  )
-                )}
-                <button
-                  className="rounded-md border px-2 py-1 text-xs font-semibold"
-                  onClick={() => setShapes((current) => current.slice(0, -1))}
-                  disabled={shapes.length === 0}
-                >
-                  Undo overlay
-                </button>
-              </div>
-            </div>
-            <div className="h-[460px] min-h-[60vh] w-full" ref={mapEl} />
-          </div>
+          <PropertyBoundaryMap
+            trees={mapTrees}
+            selectedTreeId={selectedId}
+            onSelectTree={selectTree}
+            onGpsTreeRequest={newTree}
+          />
 
           <div className="rounded-lg border border-forest-100 bg-white p-4 shadow-panel">
             <div className="mb-3 flex items-center gap-2">
@@ -745,23 +619,7 @@ export default function InventoryApp() {
                     className={`grid w-full grid-cols-[1fr_auto] gap-2 rounded-md border p-3 text-left ${
                       selectedId === record.id ? "border-forest-700 bg-forest-50" : "border-slate-200"
                     }`}
-                    onClick={() => {
-                      setSelectedId(record.id);
-                      setDraft({
-                        id: record.id,
-                        latitude: String(record.latitude),
-                        longitude: String(record.longitude),
-                        species: record.species,
-                        circumferenceIn: String(record.circumferenceIn),
-                        heightFt: String(record.heightFt),
-                        health: record.health,
-                        status: record.status,
-                        conflictType: record.conflictType,
-                        notes: record.notes,
-                        photos: record.photos
-                      });
-                      mapRef.current?.setView([record.latitude, record.longitude], 19);
-                    }}
+                    onClick={() => selectTree(record.id)}
                   >
                     <span>
                       <span className="block font-semibold text-forest-900">
@@ -772,7 +630,7 @@ export default function InventoryApp() {
                       </span>
                     </span>
                     <span className="text-right text-xs font-semibold uppercase text-slate-500">
-                      {record.conflictType !== "none" ? "conflict" : record.status}
+                      {record.conflictType !== "none" ? "conflict" : statusDisplay(record.status)}
                     </span>
                   </button>
                 ))
