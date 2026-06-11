@@ -1,21 +1,31 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
 import dynamic from "next/dynamic";
 import { booleanPointInPolygon, point } from "@turf/turf";
 import {
   Camera,
   Crosshair,
+  Database,
   Download,
   MapPin,
   Plus,
   Save,
-  Trash2
+  Trash2,
+  Upload
 } from "lucide-react";
 import { propertyBoundaryGeoJson } from "../data/propertyBoundary";
-import type { Tree, TreeStatus } from "../types/tree";
-
-type ConflictType = "none" | "driveway" | "building" | "septic" | "utility" | "boundary";
+import {
+  createInventoryBackup,
+  loadInventory,
+  parseInventoryBackup,
+  replacePersistedInventory,
+  requestPersistentStorage,
+  saveInventoryDraft,
+  saveInventoryRecords
+} from "../lib/treePersistence";
+import type { ConflictType, DraftTree, Photo, Tree, TreeRecord, TreeStatus } from "../types/tree";
 
 const PropertyBoundaryMap = dynamic(() => import("./PropertyBoundaryMap"), {
   ssr: false,
@@ -25,48 +35,6 @@ const PropertyBoundaryMap = dynamic(() => import("./PropertyBoundaryMap"), {
     </div>
   )
 });
-
-type Photo = {
-  id: string;
-  name: string;
-  dataUrl: string;
-};
-
-type TreeRecord = {
-  id: string;
-  latitude: number;
-  longitude: number;
-  species: string;
-  circumferenceIn: number;
-  dbhIn: number;
-  heightFt: number;
-  health: "excellent" | "good" | "fair" | "poor" | "dead";
-  status: TreeStatus;
-  conflictType: ConflictType;
-  notes: string;
-  photos: Photo[];
-  timberBoardFeet: number;
-  firewoodCords: number;
-  mulchCubicYards: number;
-  createdAt: string;
-  updatedAt: string;
-};
-
-type DraftTree = {
-  id?: string;
-  latitude: string;
-  longitude: string;
-  species: string;
-  circumferenceIn: string;
-  heightFt: string;
-  health: TreeRecord["health"];
-  status: TreeStatus;
-  conflictType: ConflictType;
-  notes: string;
-  photos: Photo[];
-};
-
-const STORAGE_KEY = "tree-inventory-records-v1";
 
 const SPECIES = [
   "Douglas Fir",
@@ -90,9 +58,28 @@ const SPECIES_FACTORS: Record<string, number> = {
   "Red Alder": 0.36
 };
 
+const GPS_TARGET_ACCURACY_M = 5;
+const GPS_MAX_CAPTURE_MS = 30000;
+
+type GpsSample = {
+  latitude: string;
+  longitude: string;
+  accuracyM: number;
+};
+
+type BatchDraft = {
+  count: string;
+  diameterMinIn: string;
+  diameterMaxIn: string;
+  heightMinFt: string;
+  heightMaxFt: string;
+  spreadRadiusFt: string;
+};
+
 const defaultDraft: DraftTree = {
   latitude: "",
   longitude: "",
+  gpsAccuracyM: null,
   species: SPECIES[0],
   circumferenceIn: "",
   heightFt: "80",
@@ -101,6 +88,15 @@ const defaultDraft: DraftTree = {
   conflictType: "none",
   notes: "",
   photos: []
+};
+
+const defaultBatchDraft: BatchDraft = {
+  count: "5",
+  diameterMinIn: "8",
+  diameterMaxIn: "16",
+  heightMinFt: "40",
+  heightMaxFt: "80",
+  spreadRadiusFt: "25"
 };
 
 function makeId(prefix: string) {
@@ -127,6 +123,90 @@ function statusDisplay(status: TreeStatus) {
   return status.replace("-", " ");
 }
 
+function formatGpsAccuracy(accuracyM: number | null) {
+  if (accuracyM === null) return "unknown";
+  if (accuracyM >= 1000) {
+    return `${(accuracyM / 1000).toLocaleString(undefined, {
+      maximumFractionDigits: accuracyM >= 10000 ? 0 : 1
+    })} km`;
+  }
+  if (accuracyM >= 10) return `${Math.round(accuracyM)} m`;
+  return `${accuracyM.toFixed(1)} m`;
+}
+
+function gpsCaptureMessage(accuracyM: number) {
+  if (accuracyM > 1000) return `Low GPS accuracy: about ${formatGpsAccuracy(accuracyM)}`;
+  if (accuracyM > 50) return `Rough GPS accuracy: about ${formatGpsAccuracy(accuracyM)}`;
+  return `Captured within ${formatGpsAccuracy(accuracyM)}`;
+}
+
+function gpsProgressMessage(bestAccuracyM: number | null, sampleCount: number) {
+  if (bestAccuracyM === null) return "Improving GPS accuracy...";
+
+  return `Improving GPS accuracy... best ${formatGpsAccuracy(bestAccuracyM)} from ${sampleCount} ${
+    sampleCount === 1 ? "reading" : "readings"
+  }`;
+}
+
+function gpsSampleFromPosition(position: GeolocationPosition): GpsSample {
+  return {
+    latitude: position.coords.latitude.toFixed(7),
+    longitude: position.coords.longitude.toFixed(7),
+    accuracyM: Number(position.coords.accuracy.toFixed(1))
+  };
+}
+
+function isInsideProperty(latitude: number, longitude: number) {
+  return booleanPointInPolygon(point([longitude, latitude]), propertyBoundaryGeoJson);
+}
+
+function interpolateRange(min: number, max: number, index: number, count: number) {
+  if (count === 1) return (min + max) / 2;
+  return min + ((max - min) * index) / (count - 1);
+}
+
+function spreadFromCenter(
+  latitude: number,
+  longitude: number,
+  index: number,
+  count: number,
+  radiusFt: number
+) {
+  const radiusM = radiusFt * 0.3048;
+  if (radiusM <= 0) return { latitude, longitude };
+
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  const angle = index * goldenAngle;
+  const distanceM = Math.sqrt((index + 0.5) / count) * radiusM;
+  const latitudeMeters = Math.cos(angle) * distanceM;
+  const longitudeMeters = Math.sin(angle) * distanceM;
+  const metersPerLatitudeDegree = 111320;
+  const metersPerLongitudeDegree = Math.max(
+    1,
+    metersPerLatitudeDegree * Math.cos((latitude * Math.PI) / 180)
+  );
+
+  return {
+    latitude: Number((latitude + latitudeMeters / metersPerLatitudeDegree).toFixed(7)),
+    longitude: Number((longitude + longitudeMeters / metersPerLongitudeDegree).toFixed(7))
+  };
+}
+
+function boundedClusterPosition(
+  latitude: number,
+  longitude: number,
+  index: number,
+  count: number,
+  radiusFt: number
+) {
+  for (const scale of [1, 0.75, 0.5, 0.25, 0]) {
+    const candidate = spreadFromCenter(latitude, longitude, index, count, radiusFt * scale);
+    if (isInsideProperty(candidate.latitude, candidate.longitude)) return candidate;
+  }
+
+  return { latitude, longitude };
+}
+
 function csvEscape(value: string | number) {
   const raw = String(value);
   return /[",\n]/.test(raw) ? `"${raw.replaceAll('"', '""')}"` : raw;
@@ -137,6 +217,7 @@ function asCsv(records: TreeRecord[]) {
     "Tree ID",
     "Latitude",
     "Longitude",
+    "GPS Accuracy M",
     "Species",
     "Circumference In",
     "DBH In",
@@ -155,6 +236,7 @@ function asCsv(records: TreeRecord[]) {
     record.id,
     record.latitude,
     record.longitude,
+    record.gpsAccuracyM ?? "",
     record.species,
     record.circumferenceIn,
     record.dbhIn,
@@ -173,14 +255,17 @@ function asCsv(records: TreeRecord[]) {
 }
 
 export default function InventoryApp() {
-  const [records, setRecords] = useState<TreeRecord[]>(() => {
-    if (typeof window === "undefined") return [];
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    return stored ? (JSON.parse(stored) as TreeRecord[]) : [];
-  });
+  const [records, setRecords] = useState<TreeRecord[]>([]);
   const [draft, setDraft] = useState<DraftTree>(defaultDraft);
+  const [batchDraft, setBatchDraft] = useState<BatchDraft>(defaultBatchDraft);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [gpsMessage, setGpsMessage] = useState("GPS not captured");
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [isCapturingGps, setIsCapturingGps] = useState(false);
+  const [persistenceMessage, setPersistenceMessage] = useState("Loading saved inventory...");
+  const gpsWatchIdRef = useRef<number | null>(null);
+  const gpsTimeoutRef = useRef<number | null>(null);
+  const bestGpsSampleRef = useRef<GpsSample | null>(null);
 
   useEffect(() => {
     if ("serviceWorker" in navigator) {
@@ -188,9 +273,96 @@ export default function InventoryApp() {
     }
   }, []);
 
+  const clearGpsCapture = useCallback(() => {
+    if (gpsWatchIdRef.current !== null && typeof navigator !== "undefined" && navigator.geolocation) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+
+    if (gpsTimeoutRef.current !== null) {
+      window.clearTimeout(gpsTimeoutRef.current);
+      gpsTimeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearGpsCapture, [clearGpsCapture]);
+
   useEffect(() => {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
-  }, [records]);
+    let cancelled = false;
+
+    async function hydrateInventory() {
+      try {
+        const loaded = await loadInventory();
+        if (cancelled) return;
+
+        const loadedDraft = loaded.draft ?? defaultDraft;
+
+        setRecords(loaded.records);
+        setDraft(loadedDraft);
+        setSelectedId(loadedDraft.id ?? null);
+        setIsHydrated(true);
+
+        const persistenceState = await requestPersistentStorage().catch(() => "unsupported" as const);
+        if (cancelled) return;
+
+        if (loaded.migratedLegacyRecords) {
+          setPersistenceMessage("Upgraded saved records to device database");
+        } else if (persistenceState === "persisted") {
+          setPersistenceMessage("Saved to persistent device storage");
+        } else if (loaded.source === "localStorage") {
+          setPersistenceMessage("Saved in browser storage");
+        } else {
+          setPersistenceMessage("Ready to save to this device");
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setIsHydrated(true);
+        setPersistenceMessage(error instanceof Error ? error.message : "Unable to load saved inventory");
+      }
+    }
+
+    hydrateInventory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isHydrated) return;
+
+    let active = true;
+
+    saveInventoryRecords(records)
+      .then(() => {
+        if (active) setPersistenceMessage("Inventory saved to this device");
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setPersistenceMessage(error instanceof Error ? error.message : "Unable to save inventory");
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isHydrated, records]);
+
+  useEffect(() => {
+    if (!isHydrated) return;
+
+    let active = true;
+
+    saveInventoryDraft(draft).catch((error: unknown) => {
+      if (active) {
+        setPersistenceMessage(error instanceof Error ? error.message : "Unable to save draft");
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [draft, isHydrated]);
 
   const selectedRecord = useMemo(
     () => records.find((record) => record.id === selectedId) ?? null,
@@ -204,6 +376,7 @@ export default function InventoryApp() {
         species: record.species,
         latitude: record.latitude,
         longitude: record.longitude,
+        gpsAccuracyM: record.gpsAccuracyM ?? null,
         status: record.status
       })),
     [records]
@@ -249,22 +422,79 @@ export default function InventoryApp() {
       return;
     }
 
-    setGpsMessage("Capturing GPS...");
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const latitude = Number(position.coords.latitude.toFixed(7));
-        const longitude = Number(position.coords.longitude.toFixed(7));
-        setDraft((current) => ({
-          ...current,
-          latitude: String(latitude),
-          longitude: String(longitude)
-        }));
-        setGpsMessage(`Captured within ${Math.round(position.coords.accuracy)} m`);
-      },
-      (error) => setGpsMessage(error.message),
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
-    );
-  }, []);
+    clearGpsCapture();
+    bestGpsSampleRef.current = null;
+    let sampleCount = 0;
+    let finished = false;
+
+    const applySample = (sample: GpsSample) => {
+      setDraft((current) => ({
+        ...current,
+        latitude: sample.latitude,
+        longitude: sample.longitude,
+        gpsAccuracyM: sample.accuracyM
+      }));
+    };
+
+    const finishCapture = (fallbackMessage = "Unable to get a GPS fix") => {
+      if (finished) return;
+
+      finished = true;
+      clearGpsCapture();
+      setIsCapturingGps(false);
+
+      const bestSample = bestGpsSampleRef.current;
+      if (!bestSample) {
+        setGpsMessage(fallbackMessage);
+        return;
+      }
+
+      applySample(bestSample);
+      setGpsMessage(gpsCaptureMessage(bestSample.accuracyM));
+    };
+
+    setIsCapturingGps(true);
+    setGpsMessage(`Improving GPS accuracy... target ${formatGpsAccuracy(GPS_TARGET_ACCURACY_M)}`);
+
+    gpsTimeoutRef.current = window.setTimeout(() => {
+      finishCapture("GPS timed out before this browser returned a location");
+    }, GPS_MAX_CAPTURE_MS);
+
+    try {
+      gpsWatchIdRef.current = navigator.geolocation.watchPosition(
+        (position) => {
+          const sample = gpsSampleFromPosition(position);
+          sampleCount += 1;
+
+          const currentBest = bestGpsSampleRef.current;
+          if (!currentBest || sample.accuracyM < currentBest.accuracyM) {
+            bestGpsSampleRef.current = sample;
+            applySample(sample);
+          }
+
+          const bestAccuracyM = bestGpsSampleRef.current?.accuracyM ?? null;
+          if (bestAccuracyM !== null && bestAccuracyM <= GPS_TARGET_ACCURACY_M) {
+            finishCapture();
+            return;
+          }
+
+          setGpsMessage(gpsProgressMessage(bestAccuracyM, sampleCount));
+        },
+        (error) => {
+          const bestSample = bestGpsSampleRef.current;
+          if (bestSample) {
+            finishCapture();
+            return;
+          }
+
+          finishCapture(error.message);
+        },
+        { enableHighAccuracy: true, timeout: GPS_MAX_CAPTURE_MS, maximumAge: 0 }
+      );
+    } catch (error) {
+      finishCapture(error instanceof Error ? error.message : "Unable to start GPS capture");
+    }
+  }, [clearGpsCapture]);
 
   function newTree() {
     setSelectedId(null);
@@ -283,8 +513,7 @@ export default function InventoryApp() {
       return;
     }
 
-    const isInsideBoundary = booleanPointInPolygon(point([longitude, latitude]), propertyBoundaryGeoJson);
-    if (!isInsideBoundary) {
+    if (!isInsideProperty(latitude, longitude)) {
       setGpsMessage("Tree location is outside the property boundary");
       return;
     }
@@ -295,6 +524,7 @@ export default function InventoryApp() {
       id: draft.id ?? makeId("tree"),
       latitude,
       longitude,
+      gpsAccuracyM: draft.gpsAccuracyM,
       species: draft.species,
       circumferenceIn,
       dbhIn: calculated.dbhIn,
@@ -319,7 +549,103 @@ export default function InventoryApp() {
     });
     setSelectedId(record.id);
     setDraft((current) => ({ ...current, id: record.id }));
-    setGpsMessage("Tree saved inside property boundary");
+    setGpsMessage(
+      record.gpsAccuracyM && record.gpsAccuracyM > 50
+        ? `Tree saved. ${gpsCaptureMessage(record.gpsAccuracyM)}`
+        : "Tree saved inside property boundary"
+    );
+  }
+
+  function addBatchTrees() {
+    const centerLatitude = Number(draft.latitude);
+    const centerLongitude = Number(draft.longitude);
+    const count = Math.floor(Number(batchDraft.count));
+    const diameterMinIn = Number(batchDraft.diameterMinIn);
+    const diameterMaxIn = Number(batchDraft.diameterMaxIn);
+    const heightMinFt = Number(batchDraft.heightMinFt);
+    const heightMaxFt = Number(batchDraft.heightMaxFt);
+    const spreadRadiusFt = Number(batchDraft.spreadRadiusFt);
+
+    if (!Number.isFinite(centerLatitude) || !Number.isFinite(centerLongitude)) {
+      setGpsMessage("Latitude and longitude are required for batch add");
+      return;
+    }
+
+    if (!isInsideProperty(centerLatitude, centerLongitude)) {
+      setGpsMessage("Batch center is outside the property boundary");
+      return;
+    }
+
+    if (!Number.isFinite(count) || count < 1 || count > 200) {
+      setGpsMessage("Batch tree count must be between 1 and 200");
+      return;
+    }
+
+    if (
+      !Number.isFinite(diameterMinIn) ||
+      !Number.isFinite(diameterMaxIn) ||
+      diameterMinIn <= 0 ||
+      diameterMaxIn < diameterMinIn
+    ) {
+      setGpsMessage("Diameter range must use positive numbers from low to high");
+      return;
+    }
+
+    if (
+      !Number.isFinite(heightMinFt) ||
+      !Number.isFinite(heightMaxFt) ||
+      heightMinFt < 0 ||
+      heightMaxFt < heightMinFt
+    ) {
+      setGpsMessage("Height range must use numbers from low to high");
+      return;
+    }
+
+    if (!Number.isFinite(spreadRadiusFt) || spreadRadiusFt < 0 || spreadRadiusFt > 1000) {
+      setGpsMessage("Spread radius must be between 0 and 1000 ft");
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const batchId = makeId("group");
+    const batchRecords = Array.from({ length: count }, (_, index) => {
+      const dbhIn = Number(interpolateRange(diameterMinIn, diameterMaxIn, index, count).toFixed(1));
+      const heightFt = Number(interpolateRange(heightMinFt, heightMaxFt, index, count).toFixed(1));
+      const circumferenceIn = Number((dbhIn * Math.PI).toFixed(1));
+      const calculated = estimate(draft.species, circumferenceIn, heightFt);
+      const location = boundedClusterPosition(
+        centerLatitude,
+        centerLongitude,
+        index,
+        count,
+        spreadRadiusFt
+      );
+
+      return {
+        id: `${batchId}-${String(index + 1).padStart(3, "0")}`,
+        latitude: location.latitude,
+        longitude: location.longitude,
+        gpsAccuracyM: draft.gpsAccuracyM,
+        species: draft.species,
+        circumferenceIn,
+        dbhIn: calculated.dbhIn,
+        heightFt,
+        health: draft.health,
+        status: draft.status,
+        conflictType: draft.conflictType,
+        notes: draft.notes,
+        photos: [],
+        timberBoardFeet: calculated.timberBoardFeet,
+        firewoodCords: calculated.firewoodCords,
+        mulchCubicYards: calculated.mulchCubicYards,
+        createdAt: now,
+        updatedAt: now
+      } satisfies TreeRecord;
+    });
+
+    setRecords((current) => [...current, ...batchRecords]);
+    setSelectedId(null);
+    setGpsMessage(`Added ${batchRecords.length} batch trees around the current location`);
   }
 
   function deleteTree() {
@@ -339,6 +665,49 @@ export default function InventoryApp() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function exportBackup() {
+    const backup = createInventoryBackup(records, draft);
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `tree-inventory-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function importBackup(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    try {
+      const parsed = parseInventoryBackup(await file.text());
+      const nextDraft = parsed.draft ?? defaultDraft;
+      const replacesExistingData =
+        records.length > 0 || draft.id || draft.latitude || draft.longitude || draft.circumferenceIn;
+
+      if (
+        replacesExistingData &&
+        !window.confirm("Replace the current inventory on this device with this backup file?")
+      ) {
+        return;
+      }
+
+      await replacePersistedInventory(parsed.records, nextDraft);
+      setRecords(parsed.records);
+      setDraft(nextDraft);
+      setSelectedId(nextDraft.id ?? null);
+      setPersistenceMessage(`Restored ${parsed.records.length} tree records from backup`);
+    } catch (error) {
+      setPersistenceMessage(error instanceof Error ? error.message : "Unable to restore backup");
+    } finally {
+      input.value = "";
+    }
   }
 
   async function addPhotos(files: FileList | null) {
@@ -367,6 +736,7 @@ export default function InventoryApp() {
         id: record.id,
         latitude: String(record.latitude),
         longitude: String(record.longitude),
+        gpsAccuracyM: record.gpsAccuracyM ?? null,
         species: record.species,
         circumferenceIn: String(record.circumferenceIn),
         heightFt: String(record.heightFt),
@@ -383,19 +753,49 @@ export default function InventoryApp() {
   return (
     <main className="min-h-screen bg-[#f6f3ed]">
       <header className="sticky top-0 z-20 border-b border-forest-100 bg-forest-900 text-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div>
             <p className="text-xs uppercase tracking-[0.16em] text-forest-100">PWA Field Survey</p>
             <h1 className="text-lg font-semibold sm:text-2xl">Tree Inventory & Land Development</h1>
+            <p className="mt-1 inline-flex items-center gap-1 text-xs text-forest-100">
+              <Database size={13} />
+              {persistenceMessage}
+            </p>
           </div>
-          <button
-            className="inline-flex items-center gap-2 rounded-md bg-white px-3 py-2 text-sm font-semibold text-forest-900"
-            onClick={exportCsv}
-            disabled={records.length === 0}
-          >
-            <Download size={16} />
-            CSV
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              className="inline-flex items-center gap-2 rounded-md bg-white px-3 py-2 text-sm font-semibold text-forest-900 disabled:opacity-50"
+              onClick={exportBackup}
+              disabled={!isHydrated}
+            >
+              <Download size={16} />
+              Backup
+            </button>
+            <label
+              aria-disabled={!isHydrated}
+              className={`inline-flex items-center gap-2 rounded-md border border-white/50 px-3 py-2 text-sm font-semibold text-white ${
+                isHydrated ? "cursor-pointer" : "cursor-not-allowed opacity-50"
+              }`}
+            >
+              <Upload size={16} />
+              Restore
+              <input
+                className="sr-only"
+                type="file"
+                accept="application/json,.json"
+                disabled={!isHydrated}
+                onChange={importBackup}
+              />
+            </label>
+            <button
+              className="inline-flex items-center gap-2 rounded-md border border-white/50 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              onClick={exportCsv}
+              disabled={records.length === 0}
+            >
+              <Download size={16} />
+              CSV
+            </button>
+          </div>
         </div>
       </header>
 
@@ -431,7 +831,9 @@ export default function InventoryApp() {
                 <input
                   className="w-full rounded-md border border-slate-300 px-3 py-2"
                   value={draft.latitude}
-                  onChange={(event) => setDraft({ ...draft, latitude: event.target.value })}
+                  onChange={(event) =>
+                    setDraft({ ...draft, latitude: event.target.value, gpsAccuracyM: null })
+                  }
                   inputMode="decimal"
                 />
               </label>
@@ -440,18 +842,21 @@ export default function InventoryApp() {
                 <input
                   className="w-full rounded-md border border-slate-300 px-3 py-2"
                   value={draft.longitude}
-                  onChange={(event) => setDraft({ ...draft, longitude: event.target.value })}
+                  onChange={(event) =>
+                    setDraft({ ...draft, longitude: event.target.value, gpsAccuracyM: null })
+                  }
                   inputMode="decimal"
                 />
               </label>
             </div>
 
             <button
-              className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md border border-forest-500 px-3 py-2 font-semibold text-forest-700"
+              className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-md border border-forest-500 px-3 py-2 font-semibold text-forest-700 disabled:opacity-60"
               onClick={captureGps}
+              disabled={isCapturingGps}
             >
               <Crosshair size={16} />
-              Capture GPS
+              {isCapturingGps ? "Improving GPS..." : "Capture Best GPS"}
             </button>
 
             <div className="mt-4 grid grid-cols-2 gap-3">
@@ -548,6 +953,85 @@ export default function InventoryApp() {
               />
             </label>
 
+            <div className="mt-4 border-t border-forest-100 pt-4">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h3 className="font-semibold text-forest-900">Batch Group</h3>
+                <button
+                  className="inline-flex items-center gap-2 rounded-md bg-forest-700 px-3 py-2 text-sm font-semibold text-white"
+                  onClick={addBatchTrees}
+                >
+                  <Plus size={16} />
+                  Add Batch
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Count</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.count}
+                    onChange={(event) => setBatchDraft({ ...batchDraft, count: event.target.value })}
+                    inputMode="numeric"
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Spread radius (ft)</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.spreadRadiusFt}
+                    onChange={(event) =>
+                      setBatchDraft({ ...batchDraft, spreadRadiusFt: event.target.value })
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Diameter min (in)</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.diameterMinIn}
+                    onChange={(event) =>
+                      setBatchDraft({ ...batchDraft, diameterMinIn: event.target.value })
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Diameter max (in)</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.diameterMaxIn}
+                    onChange={(event) =>
+                      setBatchDraft({ ...batchDraft, diameterMaxIn: event.target.value })
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Height min (ft)</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.heightMinFt}
+                    onChange={(event) =>
+                      setBatchDraft({ ...batchDraft, heightMinFt: event.target.value })
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="font-medium">Height max (ft)</span>
+                  <input
+                    className="w-full rounded-md border border-slate-300 px-3 py-2"
+                    value={batchDraft.heightMaxFt}
+                    onChange={(event) =>
+                      setBatchDraft({ ...batchDraft, heightMaxFt: event.target.value })
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+              </div>
+            </div>
+
             <div className="mt-4">
               <label className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md border border-slate-300 px-3 py-2 font-semibold">
                 <Camera size={16} />
@@ -627,6 +1111,7 @@ export default function InventoryApp() {
                       </span>
                       <span className="text-sm text-slate-600">
                         {record.dbhIn}&quot; DBH · {record.timberBoardFeet} bd ft · {record.health}
+                        {record.gpsAccuracyM !== null && ` · GPS ${formatGpsAccuracy(record.gpsAccuracyM)}`}
                       </span>
                     </span>
                     <span className="text-right text-xs font-semibold uppercase text-slate-500">

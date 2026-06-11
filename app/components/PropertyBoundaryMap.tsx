@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import type { LatLngBoundsExpression, LatLngExpression } from "leaflet";
-import { CircleMarker, GeoJSON, MapContainer, Marker, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
+import { createLeafletContext, LeafletProvider } from "@react-leaflet/core";
+import { CircleMarker, GeoJSON, Marker, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import * as turf from "@turf/turf";
 import { boundaryPoints, propertyBoundaryGeoJson, treesToGeoJson } from "../data/propertyBoundary";
@@ -26,6 +28,14 @@ type BoundaryStats = {
   squareMeters: number;
   hectares: number;
   acres: number;
+};
+
+type StableMapContainerProps = {
+  center: LatLngExpression;
+  zoom: number;
+  zoomControl: boolean;
+  className: string;
+  children: ReactNode;
 };
 
 function getSmoothedBoundary() {
@@ -90,6 +100,44 @@ function treeIcon(status: TreeStatus, isSelected: boolean) {
   });
 }
 
+function StableMapContainer({
+  center,
+  zoom,
+  zoomControl,
+  className,
+  children
+}: StableMapContainerProps) {
+  const mapRef = useRef<L.Map | null>(null);
+  const initialViewRef = useRef({ center, zoom, zoomControl });
+  const [mapContext, setMapContext] = useState<ReturnType<typeof createLeafletContext> | null>(null);
+
+  const containerRef = useCallback((node: HTMLDivElement | null) => {
+    if (node === null) {
+      mapRef.current?.remove();
+      mapRef.current = null;
+      setMapContext(null);
+      return;
+    }
+
+    if (mapRef.current) return;
+
+    const map = new L.Map(node, {
+      zoomControl: initialViewRef.current.zoomControl
+    });
+    map.setView(initialViewRef.current.center, initialViewRef.current.zoom);
+
+    mapRef.current = map;
+    const context = createLeafletContext(map);
+    setMapContext(context);
+  }, []);
+
+  return (
+    <div ref={containerRef} className={className}>
+      {mapContext ? <LeafletProvider value={mapContext}>{children}</LeafletProvider> : null}
+    </div>
+  );
+}
+
 export default function PropertyBoundaryMap({
   trees,
   selectedTreeId,
@@ -147,7 +195,7 @@ export default function PropertyBoundaryMap({
       </div>
 
       <div className="h-[520px] min-h-[62vh] w-full">
-        <MapContainer center={center} zoom={17} zoomControl={false} className="h-full w-full">
+        <StableMapContainer center={center} zoom={17} zoomControl={false} className="h-full w-full">
           <FitBoundary bounds={bounds} />
           <ZoomState onZoom={setZoom} />
           <TileLayer
@@ -199,7 +247,7 @@ export default function PropertyBoundaryMap({
               </Marker>
             );
           })}
-        </MapContainer>
+        </StableMapContainer>
       </div>
 
       <div className="grid gap-3 border-t border-forest-100 p-3 text-sm sm:grid-cols-[1fr_auto]">
